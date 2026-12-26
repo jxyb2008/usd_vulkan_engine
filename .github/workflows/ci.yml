@@ -24,7 +24,7 @@ jobs:
   linux-build-and-test:
     name: Linux (Ubuntu 24.04, GCC + Ninja + llvmpipe)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -56,7 +56,7 @@ jobs:
             xvfb
 
       - name: Install LunarG Vulkan SDK
-        uses: humbletim/install-vulkan-sdk@e7d6e7b937bde4503c7ba5c9584c9dc68f44c4b8 # v1.2 (macOS 15 fix #20)
+        uses: ./.github/actions/install-vulkan-sdk
         with:
           version: 1.4.370.0
           cache: true
@@ -140,7 +140,10 @@ jobs:
 
           shader_root = "src/shaders"
           spv_root = "build/linux-gcc-release/shaders"
-          exts = ("*.vert", "*.frag", "*.comp")
+          exts = (
+              "*.vert", "*.frag", "*.comp", "*.geom", "*.tesc", "*.tese",
+              "*.rgen", "*.rmiss", "*.rchit", "*.rahit", "*.rint",
+          )
           sources = []
           for ext in exts:
               sources.extend(glob.glob(os.path.join(shader_root, "**", ext), recursive=True))
@@ -175,7 +178,18 @@ jobs:
 
       - name: Headless llvmpipe Vulkan render, material, and GUI test check
         run: |
-          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
+          LVP_ICD=""
+          for candidate in \
+            /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+            /usr/share/vulkan/icd.d/lvp_icd.json; do
+            if [ -f "${candidate}" ]; then
+              LVP_ICD="${candidate}"
+              break
+            fi
+          done
+          if [ -z "${LVP_ICD}" ]; then
+            LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
+          fi
           if [ ! -f "${LVP_ICD}" ]; then
             echo "Mesa llvmpipe ICD not found under /usr/share/vulkan/icd.d:" >&2
             ls -la /usr/share/vulkan/icd.d >&2 || true
@@ -218,13 +232,14 @@ jobs:
           cmake --version
 
       - name: Install LunarG Vulkan SDK
-        uses: humbletim/install-vulkan-sdk@e7d6e7b937bde4503c7ba5c9584c9dc68f44c4b8 # v1.2 (macOS 15 fix #20)
+        uses: ./.github/actions/install-vulkan-sdk
         with:
           version: 1.4.370.0
           cache: true
 
       - name: Restore CPM dependency cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache-cpm-windows
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .cpm-cache
           key: cpm-windows-${{ hashFiles('CMakeLists.txt', 'cmake/CPM.cmake') }}
@@ -234,6 +249,13 @@ jobs:
       - name: Configure (msvc-release)
         shell: pwsh
         run: cmake --preset msvc-release -DUSD_VK_REQUIRE_USD=OFF
+
+      - name: Save CPM dependency cache
+        if: steps.cache-cpm-windows.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .cpm-cache
+          key: ${{ steps.cache-cpm-windows.outputs.cache-primary-key }}
 
       - name: Build (msvc-release)
         shell: pwsh
@@ -263,7 +285,7 @@ jobs:
           clang++ --version
 
       - name: Install LunarG Vulkan SDK (with MoltenVK)
-        uses: humbletim/install-vulkan-sdk@e7d6e7b937bde4503c7ba5c9584c9dc68f44c4b8 # v1.2 (macOS 15 fix #20)
+        uses: ./.github/actions/install-vulkan-sdk
         with:
           version: 1.4.370.0
           cache: true
@@ -275,7 +297,8 @@ jobs:
           ls -la "${VULKAN_SDK}/share/vulkan/icd.d" || true
 
       - name: Restore CPM dependency cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache-cpm-macos
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .cpm-cache
           key: cpm-macos-${{ hashFiles('CMakeLists.txt', 'cmake/CPM.cmake') }}
@@ -284,6 +307,13 @@ jobs:
 
       - name: Configure (macos-release)
         run: cmake --preset macos-release -DUSD_VK_REQUIRE_USD=OFF
+
+      - name: Save CPM dependency cache
+        if: steps.cache-cpm-macos.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .cpm-cache
+          key: ${{ steps.cache-cpm-macos.outputs.cache-primary-key }}
 
       - name: Build (macos-release)
         run: cmake --build --preset macos-release --parallel
@@ -339,6 +369,7 @@ jobs:
 
           md_files = [
               "README.md",
+              "AGENTS.md",
               "CONTRIBUTING.md",
               "THIRD_PARTY_LICENSES.md",
               "SECURITY.md",
@@ -382,10 +413,54 @@ jobs:
 
       - name: Validate shell scripts syntax (bash -n)
         run: |
-          for script in scripts/*.sh; do
+          for script in scripts/*.sh .github/actions/install-vulkan-sdk/vulkan_prebuilt_helpers.sh; do
             echo "Checking syntax: ${script}"
             bash -n "${script}"
           done
+
+      - name: Verify all remote GitHub Actions uses are 40-char SHA-pinned
+        run: |
+          python3 - <<'PY'
+          import glob, re, sys
+
+          files = sorted(
+              glob.glob(".github/workflows/*.yml")
+              + glob.glob(".github/workflows/*.yaml")
+              + glob.glob(".github/actions/**/action.yml", recursive=True)
+              + glob.glob(".github/actions/**/action.yaml", recursive=True)
+          )
+          assert files, "No GitHub Actions workflow/action YAML files discovered"
+
+          uses_re = re.compile(r'^\s*(?:-\s*)?uses:\s*([^\s#]+)')
+          sha_re = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$')
+
+          unpinned = []
+          remote_count = 0
+          local_count = 0
+          for path in files:
+              for lineno, line in enumerate(open(path, encoding="utf-8"), 1):
+                  m = uses_re.match(line)
+                  if not m:
+                      continue
+                  ref = m.group(1).strip().strip("\"'")
+                  if ref.startswith("./"):
+                      local_count += 1
+                      continue
+                  remote_count += 1
+                  if not sha_re.match(ref):
+                      unpinned.append((path, lineno, ref))
+
+          assert remote_count > 0, "Expected at least one remote GitHub Action reference"
+          if unpinned:
+              for path, lineno, ref in unpinned:
+                  print(f"UNPINNED ACTION in {path}:{lineno}: {ref}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"Verified {remote_count} remote uses: references (100% 40-char SHA-pinned) "
+              f"+ {local_count} local action references across {len(files)} YAML files."
+          )
+          PY
 
       - name: Check C++ formatting (clang-format advisory gate)
         # Advisory until Wave 3 repo-wide clang-format pass lands; flip continue-on-error to false once formatted.
