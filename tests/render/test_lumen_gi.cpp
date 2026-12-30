@@ -7884,3 +7884,949 @@ def Xform "World" {
         REQUIRE(h.context.getValidationErrorCount() == 0u);
     }
 }
+
+TEST_CASE("Test 33 (Issue #2A): Steady-state animated GPU stability across RT, --no-rt, --async-compute, "
+          "--gpu-skinning & Wireframe with real animated pixel verification",
+          "[lumen_gi][issue2][stability][VulkanGPUTests]") {
+    auto countDifferingPixels = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
+                                   int threshold = 15) -> uint32_t {
+        if (a.size() != b.size() || (a.size() % 4u) != 0u) {
+            return 0u;
+        }
+        uint32_t diffCount = 0u;
+        for (size_t i = 0; i < a.size(); i += 4u) {
+            const int dr = std::abs(static_cast<int>(a[i + 0u]) - static_cast<int>(b[i + 0u]));
+            const int dg = std::abs(static_cast<int>(a[i + 1u]) - static_cast<int>(b[i + 1u]));
+            const int db = std::abs(static_cast<int>(a[i + 2u]) - static_cast<int>(b[i + 2u]));
+            if (std::max({dr, dg, db}) >= threshold) {
+                ++diffCount;
+            }
+        }
+        return diffCount;
+    };
+
+    const std::string spinningCube = scenePath("spinning_cube.usda").string();
+    const std::string walkCycle = scenePath("walk_cycle.usda").string();
+
+    // --- Part A: Hardware RT steady-state animated rigid transform stability + pixel motion proof ---
+    {
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/false, 320u, 180u);
+
+        Scene scene;
+        REQUIRE(scene.load(spinningCube));
+        h.renderer.setScene(&scene);
+        h.applySceneCamera(scene, 0);
+
+        // Cold load + settle both ping-pong frame slots before measuring steady-state deltas
+        h.renderFrames(2, 0.0f);
+        REQUIRE(scene.updateAnimationAtTimeCode(2.0));
+        REQUIRE(h.renderer.render(h.context, 0.08f));
+        REQUIRE(scene.updateAnimationAtTimeCode(4.0));
+        REQUIRE(h.renderer.render(h.context, 0.16f));
+
+        uint32_t w = 0u, hgt = 0u;
+        std::vector<uint8_t> frameEarly;
+        REQUIRE(h.renderer.captureTonemappedRGBA8(h.context, w, hgt, frameEarly));
+        REQUIRE(w == 320u);
+        REQUIRE(hgt == 180u);
+
+        const uint64_t waitIdle0 = h.context.getWaitIdleCount();
+        const uint64_t singleTime0 = h.context.getSingleTimeSubmitCount();
+        const uint32_t vmaAllocs0 = h.context.getVmaAllocationCount();
+        const auto stats0 = h.renderer.getGIStats();
+
+        for (int step = 0; step < 10; ++step) {
+            const double tc = 8.0 + static_cast<double>(step) * 3.0;
+            REQUIRE(scene.updateAnimationAtTimeCode(tc));
+            REQUIRE(h.renderer.render(h.context, static_cast<float>(tc / 24.0)));
+        }
+
+        const uint64_t waitIdleDelta = h.context.getWaitIdleCount() - waitIdle0;
+        const uint64_t singleTimeDelta = h.context.getSingleTimeSubmitCount() - singleTime0;
+        const uint32_t vmaAllocsAfter = h.context.getVmaAllocationCount();
+        const auto stats1 = h.renderer.getGIStats();
+
+        REQUIRE(waitIdleDelta == 0u);
+        REQUIRE(singleTimeDelta == 0u);
+        REQUIRE(vmaAllocsAfter == vmaAllocs0);
+        REQUIRE(stats1.tlasAllocationCount == stats0.tlasAllocationCount);
+        REQUIRE(stats1.lightUploadCount == stats0.lightUploadCount);
+        REQUIRE(stats1.instanceMappingRevision == stats0.instanceMappingRevision);
+        if (stats1.rtActive) {
+            REQUIRE(stats1.tlasInPlaceRebuildCount >= stats0.tlasInPlaceRebuildCount + 10u);
+        } else {
+            REQUIRE(stats1.tlasInPlaceRebuildCount == stats0.tlasInPlaceRebuildCount);
+        }
+
+        std::vector<uint8_t> frameLate;
+        REQUIRE(h.renderer.captureTonemappedRGBA8(h.context, w, hgt, frameLate));
+        REQUIRE(countDifferingPixels(frameEarly, frameLate) > 50u);
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part B: --no-rt fallback steady-state animated stability + pixel motion proof ---
+    {
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/true, 320u, 180u);
+
+        Scene scene;
+        REQUIRE(scene.load(spinningCube));
+        h.renderer.setScene(&scene);
+        h.applySceneCamera(scene, 0);
+
+        h.renderFrames(2, 0.0f);
+        REQUIRE(scene.updateAnimationAtTimeCode(2.0));
+        REQUIRE(h.renderer.render(h.context, 0.08f));
+        REQUIRE(scene.updateAnimationAtTimeCode(4.0));
+        REQUIRE(h.renderer.render(h.context, 0.16f));
+
+        uint32_t w = 0u, hgt = 0u;
+        std::vector<uint8_t> frameEarly;
+        REQUIRE(h.renderer.captureTonemappedRGBA8(h.context, w, hgt, frameEarly));
+
+        const uint64_t waitIdle0 = h.context.getWaitIdleCount();
+        const uint64_t singleTime0 = h.context.getSingleTimeSubmitCount();
+        const uint32_t vmaAllocs0 = h.context.getVmaAllocationCount();
+        const auto stats0 = h.renderer.getGIStats();
+        REQUIRE_FALSE(stats0.rtActive);
+
+        for (int step = 0; step < 8; ++step) {
+            const double tc = 8.0 + static_cast<double>(step) * 4.0;
+            REQUIRE(scene.updateAnimationAtTimeCode(tc));
+            REQUIRE(h.renderer.render(h.context, static_cast<float>(tc / 24.0)));
+        }
+
+        const auto stats1 = h.renderer.getGIStats();
+        REQUIRE(h.context.getWaitIdleCount() == waitIdle0);
+        REQUIRE(h.context.getSingleTimeSubmitCount() == singleTime0);
+        REQUIRE(h.context.getVmaAllocationCount() == vmaAllocs0);
+        REQUIRE(stats1.lightUploadCount == stats0.lightUploadCount);
+        REQUIRE(stats1.instanceMappingRevision == stats0.instanceMappingRevision);
+
+        std::vector<uint8_t> frameLate;
+        REQUIRE(h.renderer.captureTonemappedRGBA8(h.context, w, hgt, frameLate));
+        REQUIRE(countDifferingPixels(frameEarly, frameLate) > 50u);
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part C: --async-compute steady-state animated stability + Wireframe mode transition ---
+    {
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/false, 320u, 180u);
+        h.renderer.setAsyncComputeEnabled(true);
+
+        Scene scene;
+        REQUIRE(scene.load(spinningCube));
+        h.renderer.setScene(&scene);
+        h.applySceneCamera(scene, 0);
+
+        h.renderFrames(2, 0.0f);
+        REQUIRE(scene.updateAnimationAtTimeCode(2.0));
+        REQUIRE(h.renderer.render(h.context, 0.08f));
+        REQUIRE(scene.updateAnimationAtTimeCode(4.0));
+        REQUIRE(h.renderer.render(h.context, 0.16f));
+
+        const uint64_t waitIdle0 = h.context.getWaitIdleCount();
+        const uint64_t singleTime0 = h.context.getSingleTimeSubmitCount();
+        const uint32_t vmaAllocs0 = h.context.getVmaAllocationCount();
+        const auto stats0 = h.renderer.getGIStats();
+
+        for (int step = 0; step < 8; ++step) {
+            const double tc = 8.0 + static_cast<double>(step) * 3.0;
+            REQUIRE(scene.updateAnimationAtTimeCode(tc));
+            REQUIRE(h.renderer.render(h.context, static_cast<float>(tc / 24.0)));
+        }
+
+        const auto stats1 = h.renderer.getGIStats();
+        REQUIRE(h.context.getWaitIdleCount() == waitIdle0);
+        REQUIRE(h.context.getSingleTimeSubmitCount() == singleTime0);
+        REQUIRE(h.context.getVmaAllocationCount() == vmaAllocs0);
+        REQUIRE(stats1.tlasAllocationCount == stats0.tlasAllocationCount);
+        if (stats1.rtActive) {
+            REQUIRE(stats1.tlasInPlaceRebuildCount >= stats0.tlasInPlaceRebuildCount + 8u);
+        } else {
+            REQUIRE(stats1.tlasInPlaceRebuildCount == stats0.tlasInPlaceRebuildCount);
+        }
+
+        // Transition AsyncCompute -> Wireframe (with animated frames) -> AsyncCompute cleanly
+        h.renderer.setWireframeMode(true);
+        for (int step = 0; step < 3; ++step) {
+            const double tc = 36.0 + static_cast<double>(step) * 2.0;
+            REQUIRE(scene.updateAnimationAtTimeCode(tc));
+            REQUIRE(h.renderer.render(h.context, static_cast<float>(tc / 24.0)));
+        }
+        h.renderer.setWireframeMode(false);
+        for (int step = 0; step < 3; ++step) {
+            const double tc = 44.0 + static_cast<double>(step) * 2.0;
+            REQUIRE(scene.updateAnimationAtTimeCode(tc));
+            REQUIRE(h.renderer.render(h.context, static_cast<float>(tc / 24.0)));
+        }
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part D: --gpu-skinning steady-state animated stability + real deformed pose pixel proof ---
+    {
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/false, 320u, 180u);
+        h.renderer.setGpuSkinningEnabled(true);
+
+        Scene scene;
+        scene.setGpuSkinningEnabled(true);
+        REQUIRE(scene.load(walkCycle));
+        h.renderer.setScene(&scene);
+        h.applySceneCamera(scene, 0);
+
+        h.renderFrames(2, 0.0f);
+        REQUIRE(scene.updateAnimationAtTimeCode(2.0));
+        REQUIRE(h.renderer.render(h.context, 0.08f));
+        REQUIRE(scene.updateAnimationAtTimeCode(4.0));
+        REQUIRE(h.renderer.render(h.context, 0.16f));
+
+        uint32_t w = 0u, hgt = 0u;
+        std::vector<uint8_t> poseEarly;
+        REQUIRE(h.renderer.captureTonemappedRGBA8(h.context, w, hgt, poseEarly));
+
+        const uint64_t waitIdle0 = h.context.getWaitIdleCount();
+        const uint64_t singleTime0 = h.context.getSingleTimeSubmitCount();
+        const uint32_t vmaAllocs0 = h.context.getVmaAllocationCount();
+        const auto stats0 = h.renderer.getGIStats();
+
+        for (int step = 0; step < 10; ++step) {
+            const double tc = 6.0 + static_cast<double>(step) * 1.5;
+            REQUIRE(scene.updateAnimationAtTimeCode(tc));
+            REQUIRE(h.renderer.render(h.context, static_cast<float>(tc / 24.0)));
+        }
+
+        const auto stats1 = h.renderer.getGIStats();
+        REQUIRE(h.context.getWaitIdleCount() == waitIdle0);
+        REQUIRE(h.context.getSingleTimeSubmitCount() == singleTime0);
+        REQUIRE(h.context.getVmaAllocationCount() == vmaAllocs0);
+        REQUIRE(stats1.tlasAllocationCount == stats0.tlasAllocationCount);
+        REQUIRE(stats1.lightUploadCount == stats0.lightUploadCount);
+        REQUIRE(stats1.instanceMappingRevision == stats0.instanceMappingRevision);
+        if (stats1.rtActive) {
+            REQUIRE(stats1.tlasInPlaceRebuildCount >= stats0.tlasInPlaceRebuildCount + 10u);
+            REQUIRE(stats1.blasRefitCount >= stats0.blasRefitCount + 10u);
+        } else {
+            REQUIRE(stats1.blasRefitCount == stats0.blasRefitCount);
+        }
+
+        std::vector<uint8_t> poseLate;
+        REQUIRE(h.renderer.captureTonemappedRGBA8(h.context, w, hgt, poseLate));
+        REQUIRE(countDifferingPixels(poseEarly, poseLate) > 50u);
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+}
+
+TEST_CASE("Test 34 (Issue #2B): Staggered periodic BLAS rebuilds, async picking during animation, "
+          "#3 resting motion + simultaneous light change & markDeviceLost() clean shutdown",
+          "[lumen_gi][issue2][stability][VulkanGPUTests]") {
+    const std::string spinningCube = scenePath("spinning_cube.usda").string();
+    const std::string walkCycle = scenePath("walk_cycle.usda").string();
+
+    // --- Part A: Staggered periodic clean dynamic BLAS rebuilds (MODE_BUILD_KHR w/ ALLOW_UPDATE) ---
+    {
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/false, 320u, 180u);
+        h.renderer.setGpuSkinningEnabled(true);
+
+        Scene scene;
+        scene.setGpuSkinningEnabled(true);
+        REQUIRE(scene.load(walkCycle));
+        h.renderer.setScene(&scene);
+        h.applySceneCamera(scene, 0);
+
+        h.renderFrames(2, 0.0f);
+        h.renderer.setPeriodicBlasRebuildInterval(4u);
+
+        const uint64_t waitIdle0 = h.context.getWaitIdleCount();
+        const uint64_t singleTime0 = h.context.getSingleTimeSubmitCount();
+        const uint32_t vmaAllocs0 = h.context.getVmaAllocationCount();
+        const auto stats0 = h.renderer.getGIStats();
+
+        for (int step = 1; step <= 12; ++step) {
+            const double tc = static_cast<double>(step) * 1.5;
+            REQUIRE(scene.updateAnimationAtTimeCode(tc));
+            REQUIRE(h.renderer.render(h.context, static_cast<float>(tc / 24.0)));
+        }
+
+        const auto stats1 = h.renderer.getGIStats();
+        REQUIRE(h.context.getWaitIdleCount() == waitIdle0);
+        REQUIRE(h.context.getSingleTimeSubmitCount() == singleTime0);
+        REQUIRE(h.context.getVmaAllocationCount() == vmaAllocs0);
+        REQUIRE(stats1.tlasAllocationCount == stats0.tlasAllocationCount);
+        if (stats1.rtActive) {
+            REQUIRE(stats1.blasRefitCount > stats0.blasRefitCount);
+            REQUIRE(stats1.blasPeriodicRebuildCount >= stats0.blasPeriodicRebuildCount + 2u);
+        } else {
+            REQUIRE(stats1.blasPeriodicRebuildCount == stats0.blasPeriodicRebuildCount);
+        }
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part B: Async GPU picking stays valid (zero dropped picks) during active animation ---
+    {
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/false, 320u, 180u);
+
+        Scene scene;
+        REQUIRE(scene.load(spinningCube));
+        h.renderer.setScene(&scene);
+        h.applySceneCamera(scene, 0);
+
+        h.renderFrames(2, 0.0f);
+
+        bool gotPick = false;
+        usd_vk::GpuPickResult receivedPick{};
+        h.renderer.setPickResultCallback([&](const usd_vk::GpuPickResult& res) {
+            if (res.userTag == 777u) {
+                gotPick = true;
+                receivedPick = res;
+            }
+        });
+
+        const uint64_t waitIdle0 = h.context.getWaitIdleCount();
+        const uint64_t singleTime0 = h.context.getSingleTimeSubmitCount();
+        const uint64_t mappingRev0 = h.renderer.getGIStats().instanceMappingRevision;
+
+        for (int step = 1; step <= 8; ++step) {
+            const double tc = static_cast<double>(step) * 3.0;
+            REQUIRE(scene.updateAnimationAtTimeCode(tc));
+            if (step == 2) {
+                usd_vk::GpuPickRequest req{};
+                req.normU = 0.5f;
+                req.normV = 0.5f;
+                req.op = usd_vk::SelectionOp::Replace;
+                req.userTag = 777u;
+                h.renderer.requestPointPick(req);
+            }
+            REQUIRE(h.renderer.render(h.context, static_cast<float>(tc / 24.0)));
+        }
+
+        REQUIRE(h.context.getWaitIdleCount() == waitIdle0);
+        REQUIRE(h.context.getSingleTimeSubmitCount() == singleTime0);
+        REQUIRE(h.renderer.getGIStats().instanceMappingRevision == mappingRev0);
+        REQUIRE(gotPick);
+        REQUIRE(receivedPick.hit);
+        REQUIRE(receivedPick.sceneInstanceIndex < scene.getInstanceCount());
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part C: #3 resting motion flush + simultaneous animated light change on the SAME frame ---
+    {
+        ScopedTempDir tmp("issue2_rest_motion_plus_light");
+        const std::filesystem::path sceneFile = tmp.dir / "rest_and_light.usda";
+        {
+            std::ofstream ofs(sceneFile);
+            REQUIRE(ofs.good());
+            ofs << R"usda(#usda 1.0
+(
+    defaultPrim = "World"
+    startTimeCode = 1
+    endTimeCode = 3
+    timeCodesPerSecond = 24
+    metersPerUnit = 1.0
+    upAxis = "Y"
+)
+
+def Xform "World" {
+    def Scope "Looks" {
+        def Material "Mat_White" {
+            token outputs:surface.connect = </World/Looks/Mat_White/Preview.outputs:surface>
+            def Shader "Preview" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.75, 0.75, 0.75)
+                float inputs:roughness = 0.7
+                token outputs:surface
+            }
+        }
+    }
+
+    def DistantLight "Sun" {
+        color3f inputs:color = (1.0, 1.0, 1.0)
+        float inputs:intensity.timeSamples = {
+            1: 1.0,
+            2: 1.0,
+            3: 10.0,
+        }
+        bool inputs:normalize = true
+        float3 xformOp:rotateXYZ = (-35, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def Mesh "MovingWall" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+        rel material:binding = </World/Looks/Mat_White>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.5, -1.5, 0.0), (1.5, -1.5, 0.0), (1.5, 1.5, 0.0), (-1.5, 1.5, 0.0)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (interpolation = "vertex")
+        double3 xformOp:translate.timeSamples = {
+            1: (-0.2, 0.0, 0.0),
+            2: (0.1, 0.0, 0.0),
+            3: (0.1, 0.0, 0.0),
+        }
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+)usda";
+        }
+
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/false, 320u, 180u);
+
+        Scene scene;
+        usd_vk::SceneLoadOptions opts{};
+        opts.initialTimeCode = 1.0;
+        REQUIRE(scene.load(sceneFile.string(), opts));
+
+        h.renderer.setScene(&scene);
+        h.camera.setFromPose(glm::vec3(0.0f, 0.0f, 3.2f), glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        h.activeFovY = 45.0f;
+        h.renderer.setCameraLens(h.activeFovY, 0.05f, 50.0f);
+        h.renderer.setDebugView(usd_vk::DebugView::DirectLighting);
+
+        // Warm up frame 1 (cold load)
+        h.renderFrames(2, 0.0f);
+
+        auto meanCenterLuminance = [&]() -> double {
+            uint32_t w = 0u, hgt = 0u;
+            std::vector<float> hdr;
+            REQUIRE(h.renderer.captureLinearHDR(h.context, w, hgt, hdr));
+            double sum = 0.0;
+            uint32_t cnt = 0u;
+            for (uint32_t y = hgt / 3u; y < (hgt * 2u) / 3u; ++y) {
+                for (uint32_t x = w / 3u; x < (w * 2u) / 3u; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+                    sum += 0.2126 * hdr[idx + 0u] + 0.7152 * hdr[idx + 1u] + 0.0722 * hdr[idx + 2u];
+                    ++cnt;
+                }
+            }
+            REQUIRE(cnt > 0u);
+            return sum / static_cast<double>(cnt);
+        };
+
+        // Step 1 -> 2: MovingWall moves (creates pending GPU transform motion), Sun stays at 1.0
+        const uint64_t lightUpBeforeStep2 = h.renderer.getGIStats().lightUploadCount;
+        REQUIRE(scene.setTimeCode(2.0));
+        REQUIRE(h.renderer.render(h.context, 0.04f));
+        REQUIRE(h.renderer.getGIStats().lightUploadCount == lightUpBeforeStep2);
+        const double lumDim = meanCenterLuminance();
+        REQUIRE(lumDim > 0.01);
+
+        // Clear CPU pending transform velocity WITHOUT bumping m_transformRevision, then step 2 -> 3
+        // where MovingWall rests (transformRevision UNCHANGED!) while Sun jumps 1.0 -> 10.0 (lightRevision +1!)
+        (void)scene.clearTransformMotionHistory(/*suppressDynamicVertexMotion=*/false);
+        const uint64_t xfRev2 = scene.getTransformRevision();
+        const uint64_t lightRev2 = scene.getLightRevision();
+        REQUIRE(scene.setTimeCode(3.0));
+        REQUIRE(scene.getTransformRevision() == xfRev2);
+        REQUIRE(scene.getLightRevision() == lightRev2 + 1u);
+
+        const uint64_t waitIdleBefore3 = h.context.getWaitIdleCount();
+        const uint64_t singleTimeBefore3 = h.context.getSingleTimeSubmitCount();
+        const auto statsBefore3 = h.renderer.getGIStats();
+
+        // Single frame 3 MUST simultaneously flush resting motion (0 TLAS rebuild!) AND upload the new light!
+        REQUIRE(h.renderer.render(h.context, 0.08f));
+
+        const auto statsAfter3 = h.renderer.getGIStats();
+        REQUIRE(h.context.getWaitIdleCount() == waitIdleBefore3);
+        REQUIRE(h.context.getSingleTimeSubmitCount() == singleTimeBefore3);
+        REQUIRE(statsAfter3.tlasAllocationCount == statsBefore3.tlasAllocationCount);
+        REQUIRE(statsAfter3.tlasInPlaceRebuildCount == statsBefore3.tlasInPlaceRebuildCount); // ZERO TLAS rebuild!
+        REQUIRE(statsAfter3.lightUploadCount == statsBefore3.lightUploadCount + 1u);          // Light NOT dropped!
+
+        // Let direct denoiser/capture converge on frame 3's bright light and confirm real HDR brightness jump!
+        h.renderFrames(4, 0.12f);
+        const double lumBright = meanCenterLuminance();
+        REQUIRE(lumBright > lumDim * 2.5);
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part D: markDeviceLost() clean Renderer::render() early exit ---
+    {
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/false, 320u, 180u);
+
+        Scene scene;
+        REQUIRE(scene.load(spinningCube));
+        h.renderer.setScene(&scene);
+        h.applySceneCamera(scene, 0);
+        REQUIRE(h.renderer.render(h.context, 0.0f));
+
+        h.context.markDeviceLost("Test 34D synthetic device lost");
+        REQUIRE(h.context.isDeviceLost());
+        REQUIRE_FALSE(h.renderer.render(h.context, 0.04f));
+        h.renderer.cleanup(h.context);
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+}
+
+TEST_CASE("Test 35 (Issue #2C): Free-slot light texture refresh, discard rollback (SubMeshRef + GPU skinning), "
+          "starvation-free multi-prototype BLAS rebuilds, animated resize/minimize & >64 capacity growth",
+          "[lumen_gi][issue2][stability][VulkanGPUTests]") {
+    auto writeTinyTga = [](const std::filesystem::path& path, uint8_t r, uint8_t g, uint8_t b) {
+        std::ofstream ofs(path, std::ios::binary);
+        REQUIRE(ofs.good());
+        const uint8_t hdr[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 24, 0};
+        ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        const uint8_t px[3] = {b, g, r};
+        for (int i = 0; i < 4; ++i) {
+            ofs.write(reinterpret_cast<const char*>(px), sizeof(px));
+        }
+        REQUIRE(ofs.good());
+    };
+
+    auto submitBridgePending = [](VulkanContext& ctx, usd_vk::SceneGpuBridge& bridge, uint32_t slot) {
+        auto scope = ctx.acquireSingleTimeCommands();
+        REQUIRE(static_cast<bool>(scope));
+        bridge.recordPendingFrameUpdates(scope.get(), ctx, slot);
+        REQUIRE(scope.submitAndWait());
+        bridge.commitPendingFrameUpdates();
+    };
+
+    // --- Part A: Recycled free-slot light texture MUST still mark bindlessTexturesDirty + descriptorsDirty ---
+    {
+        ScopedTempDir tmp("issue2_freeslot_light_tex");
+        const auto texA = tmp.dir / "light_a.tga";
+        const auto texB = tmp.dir / "light_b.tga";
+        const auto texC = tmp.dir / "light_c.tga";
+        const auto texMat = tmp.dir / "mat_keep.tga";
+        writeTinyTga(texA, 255, 32, 32);
+        writeTinyTga(texB, 32, 255, 32);
+        writeTinyTga(texC, 32, 32, 255);
+        writeTinyTga(texMat, 200, 200, 200);
+
+        const auto sceneFile = tmp.dir / "light_tex_swap.usda";
+        {
+            std::ofstream ofs(sceneFile);
+            REQUIRE(ofs.good());
+            ofs << R"usda(#usda 1.0
+(
+    defaultPrim = "World"
+    startTimeCode = 1
+    endTimeCode = 3
+    timeCodesPerSecond = 24
+    metersPerUnit = 1.0
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Scope "Looks" {
+        def Material "MatKeep" {
+            token outputs:surface.connect = </World/Looks/MatKeep/Preview.outputs:surface>
+            def Shader "Preview" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </World/Looks/MatKeep/Tex.outputs:rgb>
+                float inputs:roughness = 0.6
+                token outputs:surface
+            }
+            def Shader "Tex" {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @mat_keep.tga@
+                float2 inputs:st.connect = </World/Looks/MatKeep/ST.outputs:result>
+                color3f outputs:rgb
+            }
+            def Shader "ST" {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                token inputs:varname = "st"
+                float2 outputs:result
+            }
+        }
+    }
+    def RectLight "AnimArea" {
+        color3f inputs:color = (1.0, 1.0, 1.0)
+        float inputs:intensity = 5.0
+        float inputs:width = 1.0
+        float inputs:height = 1.0
+        asset inputs:texture:file.timeSamples = {
+            1: @light_a.tga@,
+            2: @light_b.tga@,
+            3: @light_c.tga@,
+        }
+        double3 xformOp:translate = (0.0, 2.0, 0.0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def RectLight "KeepB" {
+        color3f inputs:color = (1.0, 1.0, 1.0)
+        float inputs:intensity = 1.0
+        float inputs:width = 1.0
+        float inputs:height = 1.0
+        asset inputs:texture:file = @light_b.tga@
+        double3 xformOp:translate = (2.0, 2.0, 0.0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "Floor" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+        rel material:binding = </World/Looks/MatKeep>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1, 0, -1), (1, 0, -1), (1, 0, 1), (-1, 0, 1)]
+        normal3f[] normals = [(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)] (interpolation = "vertex")
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (interpolation = "vertex")
+    }
+}
+)usda";
+        }
+
+        usd_vk::test::ScopedVulkanTestContext fx(320, 240, /*enableValidation=*/true, "Issue2FreeSlotTex");
+        SKIP_IF_NO_DISPLAY(fx);
+        REQUIRE(fx.ready());
+
+        usd_vk::SceneGpuBridge bridge;
+        REQUIRE(bridge.initialize(fx.context, /*enableRT=*/false));
+
+        Scene scene;
+        usd_vk::SceneLoadOptions opts{};
+        opts.initialTimeCode = 1.0;
+        REQUIRE(scene.load(sceneFile.string(), opts));
+
+        // Cold load at tc=1: loads mat_keep (slot N), light_a (slot N+1), light_b (slot N+2)
+        (void)bridge.syncScene(fx.context, &scene);
+        const size_t countAt1 = bridge.getTextureManager().getTextureCount();
+        REQUIRE(countAt1 >= 7u);
+
+        // Step to tc=2: AnimArea switches light_a -> light_b; light_a (non-trailing slot!) is evicted into m_freeSlots!
+        REQUIRE(scene.setTimeCode(2.0));
+        const auto flags2 = bridge.syncSceneForFrame(fx.context, &scene, 0u);
+        REQUIRE(flags2.bindlessTexturesDirty);
+        REQUIRE(flags2.descriptorsDirty);
+        submitBridgePending(fx.context, bridge, 0u);
+
+        const size_t countAt2 = bridge.getTextureManager().getTextureCount();
+        const uint64_t mutRevAt2 = bridge.getTextureManager().getMutationRevision();
+        REQUIRE(countAt2 == countAt1); // Non-trailing hole stays in m_freeSlots!
+
+        // Step to tc=3: AnimArea loads light_c INTO the recycled free slot (getTextureCount() UNCHANGED, 0 evictions!)
+        REQUIRE(scene.setTimeCode(3.0));
+        const auto flags3 = bridge.syncSceneForFrame(fx.context, &scene, 1u);
+        REQUIRE(bridge.getTextureManager().getTextureCount() == countAt2);
+        REQUIRE(bridge.getTextureManager().getMutationRevision() > mutRevAt2);
+        REQUIRE(flags3.bindlessTexturesDirty);
+        REQUIRE(flags3.descriptorsDirty);
+        submitBridgePending(fx.context, bridge, 1u);
+
+        bridge.cleanup(fx.context);
+        REQUIRE(fx.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part B: discardPendingFrameUpdates() rollback preserves SubMeshRef upload & initial GPU skinning ---
+    {
+        ScopedTempDir tmp("issue2_discard_rollback");
+        const auto swapSceneFile = tmp.dir / "swap_vis.usda";
+        {
+            std::ofstream ofs(swapSceneFile);
+            REQUIRE(ofs.good());
+            ofs << R"usda(#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1.0
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Scope "Looks" {
+        def Material "MatA" {
+            token outputs:surface.connect = </World/Looks/MatA/P.outputs:surface>
+            def Shader "P" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.9, 0.1, 0.1)
+                token outputs:surface
+            }
+        }
+        def Material "MatB" {
+            token outputs:surface.connect = </World/Looks/MatB/P.outputs:surface>
+            def Shader "P" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.1, 0.9, 0.1)
+                token outputs:surface
+            }
+        }
+    }
+    def Mesh "MeshA" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+        rel material:binding = </World/Looks/MatA>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1, -1, 0), (0, -1, 0), (0, 1, 0), (-1, 1, 0)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (interpolation = "vertex")
+    }
+    def Mesh "MeshB" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+        rel material:binding = </World/Looks/MatB>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(0, -1, 0), (1, -1, 0), (1, 1, 0), (0, 1, 0)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (interpolation = "vertex")
+    }
+}
+)usda";
+        }
+
+        usd_vk::test::ScopedVulkanTestContext fx(320, 240, /*enableValidation=*/true, "Issue2DiscardRollback");
+        SKIP_IF_NO_DISPLAY(fx);
+        REQUIRE(fx.ready());
+
+        auto readFirstSubMeshRef = [&](vk::Buffer subMeshBuf) -> usd_vk::GpuSubMeshRef {
+            usd_vk::VulkanBuffer staging;
+            REQUIRE(staging.createVma(fx.context, sizeof(usd_vk::GpuSubMeshRef), vk::BufferUsageFlagBits::eTransferDst,
+                                      VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                                      vk::MemoryPropertyFlagBits::eHostVisible));
+            {
+                auto scope = fx.context.acquireSingleTimeCommands();
+                REQUIRE(static_cast<bool>(scope));
+                vk::BufferCopy copy{0u, 0u, sizeof(usd_vk::GpuSubMeshRef)};
+                scope.get().copyBuffer(subMeshBuf, staging.getBuffer(), 1u, &copy);
+                REQUIRE(scope.submitAndWait());
+            }
+            (void)vmaInvalidateAllocation(fx.context.getVmaAllocator(), staging.getAllocation(), 0u,
+                                          sizeof(usd_vk::GpuSubMeshRef));
+            usd_vk::GpuSubMeshRef out{};
+            std::memcpy(&out, staging.getMappedData(), sizeof(out));
+            staging.cleanup(fx.context);
+            return out;
+        };
+
+        usd_vk::SceneGpuBridge bridge;
+        REQUIRE(bridge.initialize(fx.context, /*enableRT=*/true));
+
+        Scene scene;
+        REQUIRE(scene.load(swapSceneFile.string()));
+        (void)bridge.syncScene(fx.context, &scene);
+
+        // Hide MeshB so GPU has exactly 1 visible submesh (MeshA, materialIndex == matA)
+        REQUIRE(scene.setPrimVisible("/World/MeshB", false));
+        (void)bridge.syncSceneForFrame(fx.context, &scene, 0u);
+        submitBridgePending(fx.context, bridge, 0u);
+        const usd_vk::GpuSubMeshRef refA = readFirstSubMeshRef(bridge.getSubMeshRefBuffer());
+
+        // Equal-submesh-count swap: hide MeshA, show MeshB (subMeshRef count remains 1!)
+        REQUIRE(scene.setPrimVisible("/World/MeshA", false));
+        REQUIRE(scene.setPrimVisible("/World/MeshB", true));
+
+        // First attempt is DISCARDED before submission -> GPU still has MeshA's SubMeshRef
+        (void)bridge.syncSceneForFrame(fx.context, &scene, 1u);
+        bridge.discardPendingFrameUpdates();
+        const usd_vk::GpuSubMeshRef refAfterDiscard = readFirstSubMeshRef(bridge.getSubMeshRefBuffer());
+        REQUIRE(refAfterDiscard.materialIndex == refA.materialIndex);
+
+        // Retry MUST still detect mappingDiffersFromGpu and upload MeshB's SubMeshRef!
+        (void)bridge.syncSceneForFrame(fx.context, &scene, 1u);
+        submitBridgePending(fx.context, bridge, 1u);
+        const usd_vk::GpuSubMeshRef refB = readFirstSubMeshRef(bridge.getSubMeshRefBuffer());
+        REQUIRE(refB.materialIndex != refA.materialIndex);
+
+        // Initial cold-load GPU skinning survives record + discardPendingFrameUpdates(), AND standalone syncScene()
+        // never double-runs GPU skinning!
+        Scene skelScene;
+        skelScene.setGpuSkinningEnabled(true);
+        REQUIRE(skelScene.load(scenePath("walk_cycle.usda").string()));
+        bridge.setGpuSkinningEnabled(true);
+        (void)bridge.syncScene(fx.context, &skelScene);
+        REQUIRE(bridge.hasPendingGpuSkinning());
+
+        // Record initial skinning, then discard (simulate failed queue submit) -> must stay armed!
+        {
+            auto scope = fx.context.acquireSingleTimeCommands();
+            REQUIRE(static_cast<bool>(scope));
+            bridge.recordPendingFrameUpdates(scope.get(), fx.context, 0u);
+            scope.discard();
+            bridge.discardPendingFrameUpdates();
+        }
+        REQUIRE(bridge.hasPendingGpuSkinning());
+
+        // Commit initial skinning cleanly -> now cleared
+        submitBridgePending(fx.context, bridge, 0u);
+        REQUIRE_FALSE(bridge.hasPendingGpuSkinning());
+
+        // Standalone syncScene() on animated GPU-skinned frame preserves pendingGpuSkinning without pre-refitting BLAS
+        const uint64_t refitsBefore = bridge.getAccelStructures().getBlasRefitCount();
+        REQUIRE(skelScene.updateAnimationAtTimeCode(4.0));
+        (void)bridge.syncScene(fx.context, &skelScene);
+        REQUIRE(bridge.hasPendingGpuSkinning());
+        REQUIRE(bridge.getAccelStructures().getBlasRefitCount() == refitsBefore);
+
+        bridge.cleanup(fx.context);
+        REQUIRE(fx.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part C: Multi-prototype (6 dynamic geocaches, interval=2) starvation-free BLAS clean rebuilds ---
+    {
+        ScopedTempDir tmp("issue2_blas_fairness");
+        const auto dynSceneFile = tmp.dir / "six_dyn_quads.usda";
+        {
+            std::ofstream ofs(dynSceneFile);
+            REQUIRE(ofs.good());
+            ofs << R"usda(#usda 1.0
+(
+    defaultPrim = "World"
+    startTimeCode = 1
+    endTimeCode = 20
+    timeCodesPerSecond = 24
+    metersPerUnit = 1.0
+    upAxis = "Y"
+)
+def Xform "World" {
+    def DistantLight "Sun" {
+        color3f inputs:color = (1.0, 0.96, 0.9)
+        float inputs:intensity = 3.0
+        bool inputs:normalize = true
+        float3 xformOp:rotateXYZ = (-35, 25, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+)usda";
+            for (int p = 0; p < 6; ++p) {
+                const double xoff = (static_cast<double>(p) - 2.5) * 0.8;
+                ofs << "    def Mesh \"Dyn_" << p << "\" {\n"
+                    << "        int[] faceVertexCounts = [4]\n"
+                    << "        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+                    << "        point3f[] points.timeSamples = {\n";
+                for (int f = 1; f <= 20; ++f) {
+                    const double dy = 0.04 * static_cast<double>((f + p) % 9);
+                    ofs << "            " << f << ": [(" << (xoff - 0.25) << ", " << (-0.25 + dy) << ", 0), ("
+                        << (xoff + 0.25) << ", " << (-0.25 + dy) << ", 0), (" << (xoff + 0.25) << ", " << (0.25 + dy)
+                        << ", 0), (" << (xoff - 0.25) << ", " << (0.25 + dy) << ", 0)],\n";
+                }
+                ofs << "        }\n"
+                    << "        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] "
+                       "(interpolation = \"vertex\")\n"
+                    << "    }\n";
+            }
+            ofs << "}\n";
+        }
+
+        usd_vk::test::ScopedVulkanTestContext fx(320, 180, /*enableValidation=*/true, "Issue2BlasFairness");
+        SKIP_IF_NO_DISPLAY(fx);
+        REQUIRE(fx.ready());
+
+        usd_vk::SceneGpuBridge bridge;
+        REQUIRE(bridge.initialize(fx.context, /*enableRT=*/true));
+
+        Scene scene;
+        REQUIRE(scene.load(dynSceneFile.string()));
+        (void)bridge.syncScene(fx.context, &scene);
+        bridge.setPeriodicBlasRebuildInterval(2u); // 6 prototypes > 2/frame * 2 interval -> exposes starvation!
+
+        std::array<bool, 6> rebuiltAtLeastOnce{};
+        const uint64_t cleanStart = bridge.getAccelStructures().getBlasPeriodicRebuildCount();
+        for (int f = 2; f <= 14; ++f) {
+            REQUIRE(scene.updateAnimationAtTimeCode(static_cast<double>(f)));
+            (void)bridge.syncSceneForFrame(fx.context, &scene, static_cast<uint32_t>(f & 1));
+            const uint64_t cleanBeforeFrame = bridge.getAccelStructures().getBlasPeriodicRebuildCount();
+            submitBridgePending(fx.context, bridge, static_cast<uint32_t>(f & 1));
+            const uint64_t cleanDelta = bridge.getAccelStructures().getBlasPeriodicRebuildCount() - cleanBeforeFrame;
+            REQUIRE(cleanDelta <= 2u); // Strict 2-per-frame rebuild budget never exceeded!
+            for (uint32_t pid = 0u; pid < 6u; ++pid) {
+                if (bridge.getAccelStructures().getPrototypeBlasRefitCount(pid) == 0u) {
+                    rebuiltAtLeastOnce[pid] = true;
+                }
+            }
+        }
+
+        if (bridge.isRayTracingActive()) {
+            REQUIRE(bridge.getAccelStructures().getBlasPeriodicRebuildCount() >= cleanStart + 12u);
+            for (uint32_t pid = 0u; pid < 6u; ++pid) {
+                // Every single prototype (including high IDs 4 & 5!) MUST have received a clean BLAS rebuild
+                REQUIRE(rebuiltAtLeastOnce[pid]);
+                REQUIRE(bridge.getAccelStructures().getPrototypeBlasRefitCount(pid) <= 4u);
+            }
+        } else {
+            REQUIRE(bridge.getAccelStructures().getBlasPeriodicRebuildCount() == cleanStart);
+        }
+
+        bridge.cleanup(fx.context);
+        REQUIRE(fx.context.getValidationErrorCount() == 0u);
+    }
+
+    // --- Part D: Simultaneous animated geocache + swapchain resize/0x0 minimize + >64 instance capacity growth ---
+    {
+        ScopedTempDir tmp("issue2_resize_and_grow");
+        const auto growSceneFile = tmp.dir / "resize_grow.usda";
+        {
+            std::ofstream ofs(growSceneFile);
+            REQUIRE(ofs.good());
+            ofs << R"usda(#usda 1.0
+(
+    defaultPrim = "World"
+    startTimeCode = 1
+    endTimeCode = 10
+    timeCodesPerSecond = 24
+    metersPerUnit = 1.0
+    upAxis = "Y"
+)
+def Xform "World" {
+    def DistantLight "Sun" {
+        color3f inputs:color = (1.0, 0.96, 0.9)
+        float inputs:intensity = 3.0
+        bool inputs:normalize = true
+        float3 xformOp:rotateXYZ = (-35, 25, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+    def Mesh "HeroDeformer" {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points.timeSamples = {
+            1: [(-0.5, -0.5, 0.2), (0.5, -0.5, 0.2), (0.5, 0.5, 0.2), (-0.5, 0.5, 0.2)],
+            5: [(-0.6, -0.4, 0.2), (0.6, -0.4, 0.2), (0.6, 0.6, 0.2), (-0.6, 0.6, 0.2)],
+            10: [(-0.4, -0.6, 0.2), (0.4, -0.6, 0.2), (0.4, 0.4, 0.2), (-0.4, 0.4, 0.2)],
+        }
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (interpolation = "vertex")
+    }
+    def Xform "ExtraBatch" {
+)usda";
+            for (int i = 0; i < 72; ++i) {
+                const int col = (i % 9) - 4;
+                const int row = (i / 9) - 4;
+                const double x = static_cast<double>(col) * 0.25;
+                const double y = static_cast<double>(row) * 0.25;
+                ofs << "        def Mesh \"Tile_" << i << "\" {\n"
+                    << "            int[] faceVertexCounts = [4]\n"
+                    << "            int[] faceVertexIndices = [0, 1, 2, 3]\n"
+                    << "            point3f[] points = [(" << (x - 0.08) << ", " << (y - 0.08) << ", -0.3), ("
+                    << (x + 0.08) << ", " << (y - 0.08) << ", -0.3), (" << (x + 0.08) << ", " << (y + 0.08)
+                    << ", -0.3), (" << (x - 0.08) << ", " << (y + 0.08) << ", -0.3)]\n"
+                    << "            normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] "
+                       "(interpolation = \"vertex\")\n"
+                    << "        }\n";
+            }
+            ofs << "    }\n}\n";
+        }
+
+        HeadlessHarness h;
+        INIT_HARNESS_OR_SKIP(h, /*forceDisableRT=*/false, 320u, 180u);
+
+        Scene scene;
+        REQUIRE(scene.load(growSceneFile.string()));
+        // Start with only HeroDeformer visible (1 instance <= 64 headroom) before cold sync
+        REQUIRE(scene.setPrimVisible("/World/ExtraBatch", false));
+        h.renderer.setScene(&scene);
+        h.camera.setFromPose(glm::vec3(0.0f, 0.0f, 3.0f), glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        h.renderFrames(2, 0.0f);
+        REQUIRE(h.renderer.getGIStats().instanceCount == 1u);
+
+        // Animate geocache + simultaneous 0x0 minimize + restore (full recreateSwapchain + LumenGIPipeline::resize)
+        REQUIRE(scene.updateAnimationAtTimeCode(3.0));
+        h.renderer.notifyFramebufferResized(0u, 0u);
+        REQUIRE(h.renderer.render(h.context, 0.12f)); // Minimized skip
+
+        REQUIRE(scene.updateAnimationAtTimeCode(5.0));
+        h.renderer.notifyFramebufferResized(320u, 180u);
+        REQUIRE(h.renderer.render(h.context, 0.20f));
+
+        // Unhide all 72 extra instances -> grows across 64-instance capacity headroom in SSBOs, TLAS & Culler!
+        REQUIRE(scene.setPrimVisible("/World/ExtraBatch", true));
+        REQUIRE(scene.updateAnimationAtTimeCode(7.0));
+        REQUIRE(h.renderer.render(h.context, 0.28f));
+        REQUIRE(h.renderer.getGIStats().instanceCount == 73u);
+
+        // Animate further + second swapchain recreate while all 73 instances + dynamic geocache are active
+        REQUIRE(scene.updateAnimationAtTimeCode(9.0));
+        h.renderer.notifyFramebufferResized(320u, 180u);
+        REQUIRE(h.renderer.render(h.context, 0.36f));
+
+        uint32_t capW = 0u, capH = 0u;
+        std::vector<uint8_t> capRgba;
+        REQUIRE(h.renderer.captureTonemappedRGBA8(h.context, capW, capH, capRgba));
+        REQUIRE(capW == 320u);
+        REQUIRE(capH == 180u);
+        REQUIRE(capRgba.size() == static_cast<size_t>(capW) * capH * 4u);
+        REQUIRE(h.context.getValidationErrorCount() == 0u);
+    }
+}

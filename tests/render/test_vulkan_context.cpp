@@ -1,5 +1,6 @@
 #include "glfw_test_fixture.hpp"
 #include <catch2/catch_all.hpp>
+#include <core/path_utils.hpp>
 #include <render/gi/accel_structure.hpp>
 #include <render/gi/command_pool_ring.hpp>
 #include <render/gi/gi_types.hpp>
@@ -16,10 +17,14 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -1140,4 +1145,314 @@ TEST_CASE("VulkanContext: Concurrent SingleTimeCommandScope external sync", "[re
         buffers[w].cleanup(fx.context);
     }
     REQUIRE(fx.context.getValidationErrorCount() == 0u);
+}
+
+TEST_CASE("VulkanContext (Issue #2): Move-safe telemetry & markDeviceLost() short-circuiting",
+          "[render][vulkan][context][issue2][VulkanGPUTests]") {
+    usd_vk::test::ScopedGlfwWindow window(320, 240, "Issue2DeviceLostTest");
+    SKIP_IF_NO_DISPLAY(window);
+
+    VulkanContext ctx1;
+    REQUIRE(ctx1.initialize(window.get(), true));
+    REQUIRE_FALSE(ctx1.isDeviceLost());
+    REQUIRE(ctx1.getVmaAllocationCount() > 0u);
+
+    const uint64_t waitIdleBefore = ctx1.getWaitIdleCount();
+    ctx1.waitIdle();
+    REQUIRE(ctx1.getWaitIdleCount() == waitIdleBefore + 1u);
+
+    // Move-construct & move-assign preserve RuntimeState cleanly
+    VulkanContext ctx2(std::move(ctx1));
+    REQUIRE_FALSE(ctx1.isInitialized());
+    REQUIRE_FALSE(ctx1.isDeviceLost());
+    REQUIRE(ctx1.getWaitIdleCount() == 0u);
+    REQUIRE(ctx2.isInitialized());
+    REQUIRE(ctx2.getWaitIdleCount() == waitIdleBefore + 1u);
+
+    VulkanContext ctx3;
+    ctx3 = std::move(ctx2);
+    REQUIRE_FALSE(ctx2.isInitialized());
+    REQUIRE(ctx3.isInitialized());
+    REQUIRE_FALSE(ctx3.isDeviceLost());
+    REQUIRE(ctx3.getWaitIdleCount() == waitIdleBefore + 1u);
+
+    // Latch synthetic VK_ERROR_DEVICE_LOST and verify all GPU submission/sync helpers short-circuit cleanly
+    const uint64_t waitIdleBeforeLost = ctx3.getWaitIdleCount();
+    const uint64_t singleTimeBeforeLost = ctx3.getSingleTimeSubmitCount();
+    const uint64_t gfxSubmitsBeforeLost = ctx3.getGraphicsSubmitCount();
+
+    ctx3.markDeviceLost("Issue #2 unit test synthetic device lost");
+    REQUIRE(ctx3.isDeviceLost());
+
+    ctx3.waitIdle();
+    REQUIRE(ctx3.getWaitIdleCount() == waitIdleBeforeLost); // Short-circuited!
+
+    auto emptyScope = ctx3.acquireSingleTimeCommands();
+    REQUIRE_FALSE(static_cast<bool>(emptyScope));
+    REQUIRE(ctx3.getSingleTimeSubmitCount() == singleTimeBeforeLost);
+
+    vk::SubmitInfo dummySubmit{};
+    REQUIRE(ctx3.submitGraphicsQueue(0u, &dummySubmit, vk::Fence()) == vk::Result::eErrorDeviceLost);
+    REQUIRE(ctx3.getGraphicsSubmitCount() == gfxSubmitsBeforeLost);
+
+    REQUIRE(ctx3.getValidationErrorCount() == 0u);
+    ctx3.shutdown();
+    REQUIRE_FALSE(ctx3.isInitialized());
+    REQUIRE_FALSE(ctx3.isDeviceLost());
+}
+
+TEST_CASE("GpuFrustumCuller (Issue #2): Alternating-slot lazy staging with zero waitIdle & zero VMA churn",
+          "[render][vulkan][culling][issue2][VulkanGPUTests]") {
+    usd_vk::test::ScopedVulkanTestContext fx(640, 480, /*enableValidation=*/true, "Issue2CullSlots");
+    SKIP_IF_NO_DISPLAY(fx);
+    REQUIRE(fx.ready());
+
+    usd_vk::GpuFrustumCuller culler;
+    REQUIRE(culler.initialize(fx.context, 64u, /*framesInFlight=*/2u));
+
+    const glm::mat4 view =
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 5.0f), glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    glm::mat4 proj = glm::perspectiveRH_ZO(glm::radians(60.0f), 640.0f / 480.0f, 0.1f, 50.0f);
+    proj[1][1] *= -1.0f;
+    const glm::mat4 viewProj = proj * view;
+
+    auto makeInstances = [](uint32_t visibleCount, uint32_t totalCount) {
+        std::vector<usd_vk::GpuCullInstance> out;
+        out.reserve(totalCount);
+        for (uint32_t i = 0u; i < totalCount; ++i) {
+            usd_vk::GpuCullInstance ci{};
+            const bool inside = (i < visibleCount);
+            ci.aabbMin = inside ? glm::vec3(-0.3f, -0.3f, -1.0f) : glm::vec3(100.0f, 100.0f, 100.0f);
+            ci.aabbMax = inside ? glm::vec3(0.3f, 0.3f, 0.0f) : glm::vec3(101.0f, 101.0f, 101.0f);
+            ci.indexCount = 36u;
+            ci.firstIndex = i * 36u;
+            ci.vertexOffset = 0;
+            ci.instanceIndex = i;
+            ci.instanceCount = 1u;
+            ci.flags = 0u;
+            out.push_back(ci);
+        }
+        return out;
+    };
+
+    const uint64_t waitIdle0 = fx.context.getWaitIdleCount();
+    const uint64_t singleTime0 = fx.context.getSingleTimeSubmitCount();
+    const uint32_t vmaAllocs0 = fx.context.getVmaAllocationCount();
+
+    // Generation 1: 5 visible out of 12 (0 waitIdle, 0 single-time submits, 0 VMA allocs!)
+    const auto gen1Insts = makeInstances(5u, 12u);
+    REQUIRE(culler.stageInstances(fx.context, gen1Insts));
+    REQUIRE(fx.context.getWaitIdleCount() == waitIdle0);
+    REQUIRE(fx.context.getSingleTimeSubmitCount() == singleTime0);
+    REQUIRE(fx.context.getVmaAllocationCount() == vmaAllocs0);
+    const uint64_t gen1 = culler.getStagedGeneration();
+    REQUIRE(gen1 > 0u);
+    REQUIRE(culler.getSlotUploadedGeneration(0u) != gen1);
+    REQUIRE(culler.getSlotUploadedGeneration(1u) != gen1);
+
+    // Record slot 0 only -> slot 0 syncs to gen1, slot 1 stays behind until slot 1 records
+    {
+        auto scope = fx.context.acquireSingleTimeCommands();
+        REQUIRE(static_cast<bool>(scope));
+        culler.recordCull(scope.get(), viewProj, true, /*frameSlot=*/0u);
+        REQUIRE(scope.submitAndWait());
+    }
+    REQUIRE(culler.getSlotUploadedGeneration(0u) == gen1);
+    REQUIRE(culler.getSlotUploadedGeneration(1u) != gen1);
+    const auto statsSlot0Gen1 = culler.readbackStats(fx.context, 0u);
+    REQUIRE(statsSlot0Gen1.totalInstances == 12u);
+    REQUIRE(statsSlot0Gen1.visibleInstances == 5u);
+
+    // Record slot 1 -> slot 1 lazily copies gen1 and produces identical visible count
+    {
+        auto scope = fx.context.acquireSingleTimeCommands();
+        REQUIRE(static_cast<bool>(scope));
+        culler.recordCull(scope.get(), viewProj, true, /*frameSlot=*/1u);
+        REQUIRE(scope.submitAndWait());
+    }
+    REQUIRE(culler.getSlotUploadedGeneration(1u) == gen1);
+    const auto statsSlot1Gen1 = culler.readbackStats(fx.context, 1u);
+    REQUIRE(statsSlot1Gen1.visibleInstances == 5u);
+
+    // Generation 2: shift visibility to 9 out of 12 with ZERO waitIdle / ZERO single-time submits / ZERO VMA allocs
+    const uint64_t waitIdle1 = fx.context.getWaitIdleCount();
+    const uint64_t singleTime1 = fx.context.getSingleTimeSubmitCount();
+    const uint32_t vmaAllocs1 = fx.context.getVmaAllocationCount();
+    const auto gen2Insts = makeInstances(9u, 12u);
+    REQUIRE(culler.stageInstances(fx.context, gen2Insts));
+    REQUIRE(fx.context.getWaitIdleCount() == waitIdle1);
+    REQUIRE(fx.context.getSingleTimeSubmitCount() == singleTime1);
+    REQUIRE(fx.context.getVmaAllocationCount() == vmaAllocs1);
+    const uint64_t gen2 = culler.getStagedGeneration();
+    REQUIRE(gen2 > gen1);
+
+    // Execute both alternating slots and confirm both see updated 9 visible draws
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        auto scope = fx.context.acquireSingleTimeCommands();
+        REQUIRE(static_cast<bool>(scope));
+        culler.recordCull(scope.get(), viewProj, true, slot);
+        REQUIRE(scope.submitAndWait());
+        REQUIRE(culler.getSlotUploadedGeneration(slot) == gen2);
+        const auto stats = culler.readbackStats(fx.context, slot);
+        REQUIRE(stats.totalInstances == 12u);
+        REQUIRE(stats.visibleInstances == 9u);
+    }
+
+    // Invalidate slot 0 (simulates aborted frame submit after recordCull) -> must re-upload cleanly on next record
+    const auto gen3Insts = makeInstances(3u, 12u);
+    REQUIRE(culler.stageInstances(fx.context, gen3Insts));
+    const uint64_t gen3 = culler.getStagedGeneration();
+    REQUIRE(gen3 > gen2);
+    {
+        auto scope = fx.context.acquireSingleTimeCommands();
+        REQUIRE(static_cast<bool>(scope));
+        culler.recordCull(scope.get(), viewProj, true, /*frameSlot=*/0u);
+        scope.discard(); // Never submitted to GPU!
+        culler.invalidateSlotUpload(0u);
+    }
+    REQUIRE(culler.getSlotUploadedGeneration(0u) != gen3);
+    {
+        auto scope = fx.context.acquireSingleTimeCommands();
+        REQUIRE(static_cast<bool>(scope));
+        culler.recordCull(scope.get(), viewProj, true, /*frameSlot=*/0u);
+        REQUIRE(scope.submitAndWait());
+    }
+    REQUIRE(culler.getSlotUploadedGeneration(0u) == gen3);
+    REQUIRE(culler.readbackStats(fx.context, 0u).visibleInstances == 3u);
+
+    culler.cleanup(fx.context);
+    REQUIRE(fx.context.getValidationErrorCount() == 0u);
+}
+
+TEST_CASE("VulkanContext (Issue #2): Zero-BAR1 host staging, bounded VK_TIMEOUT fence & timeline waits",
+          "[render][vulkan][context][issue2][VulkanGPUTests]") {
+    auto setEnv = [](const char* name, const char* value) {
+#ifdef _WIN32
+        (void)_putenv_s(name, value ? value : "");
+#else
+        if (value) {
+            (void)setenv(name, value, 1);
+        } else {
+            (void)unsetenv(name);
+        }
+#endif
+    };
+    struct ScopedTimeoutEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        std::function<void(const char*, const char*)> setter;
+        ScopedTimeoutEnv(std::string k, const char* v, std::function<void(const char*, const char*)> fn)
+            : key(std::move(k)), prev(usd_vk::getEnvVar(key.c_str())), setter(std::move(fn)) {
+            setter(key.c_str(), v);
+        }
+        ~ScopedTimeoutEnv() { setter(key.c_str(), prev ? prev->c_str() : nullptr); }
+    };
+
+    // Part A: Zero-BAR1 memory type placement proof for VMA_MEMORY_USAGE_AUTO_PREFER_HOST staging
+    {
+        usd_vk::test::ScopedVulkanTestContext fx(320, 240, /*enableValidation=*/true, "Issue2ZeroBAR1");
+        SKIP_IF_NO_DISPLAY(fx);
+        REQUIRE(fx.ready());
+
+        usd_vk::VulkanBuffer hostStaging;
+        REQUIRE(hostStaging.createVma(
+            fx.context, 256u * 1024u, vk::BufferUsageFlagBits::eTransferSrc, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+            vk::MemoryPropertyFlagBits::eHostVisible));
+        REQUIRE(hostStaging.getMappedData() != nullptr);
+
+        VkMemoryPropertyFlags memProps = 0u;
+        vmaGetAllocationMemoryProperties(fx.context.getVmaAllocator(), hostStaging.getAllocation(), &memProps);
+        REQUIRE((memProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u);
+
+        const vk::PhysicalDeviceProperties devProps = fx.context.getPhysicalDevice().getProperties();
+        if (devProps.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+            // Discrete GPU (e.g. RTX 3080): host staging MUST stay off the 256 MiB DEVICE_LOCAL|HOST_VISIBLE BAR1 heap
+            REQUIRE((memProps & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0u);
+        } else {
+            // Unified-memory iGPU / CPU software rasterizer: HOST_VISIBLE satisfies system RAM placement
+            REQUIRE((memProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u);
+        }
+
+        // Legacy VulkanBuffer::create() with pure TransferSrc + HostVisible must also avoid BAR1
+        usd_vk::VulkanBuffer legacyStaging;
+        REQUIRE(
+            legacyStaging.create(fx.context, 64u * 1024u, vk::BufferUsageFlagBits::eTransferSrc,
+                                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent));
+        VkMemoryPropertyFlags legacyProps = 0u;
+        vmaGetAllocationMemoryProperties(fx.context.getVmaAllocator(), legacyStaging.getAllocation(), &legacyProps);
+        REQUIRE((legacyProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u);
+        if (devProps.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+            REQUIRE((legacyProps & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0u);
+        } else {
+            REQUIRE((legacyProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u);
+        }
+
+        legacyStaging.cleanup(fx.context);
+        hostStaging.cleanup(fx.context);
+        REQUIRE(fx.context.getValidationErrorCount() == 0u);
+    }
+
+    // Part B: Real bounded VK_TIMEOUT on an unsubmitted unsignaled fence + invalid env var resilience
+    {
+        usd_vk::test::ScopedVulkanTestContext fx(320, 240, /*enableValidation=*/true, "Issue2FenceTimeout");
+        SKIP_IF_NO_DISPLAY(fx);
+        REQUIRE(fx.ready());
+
+        vk::Fence signaledFence;
+        vk::FenceCreateInfo signaledInfo(vk::FenceCreateFlagBits::eSignaled);
+        REQUIRE(fx.context.getDevice().createFence(&signaledInfo, nullptr, &signaledFence) == vk::Result::eSuccess);
+
+        for (const char* badVal : {"0", "-5", "not_a_number", "10xyz"}) {
+            ScopedTimeoutEnv badEnv("USD_VK_FENCE_TIMEOUT_SEC", badVal, setEnv);
+            REQUIRE(fx.context.waitForFenceBounded(signaledFence, false, "bad_env_signaled_check") ==
+                    vk::Result::eSuccess);
+            REQUIRE_FALSE(fx.context.isDeviceLost());
+            REQUIRE(fx.context.getFenceTimeoutCount() == 0u);
+        }
+        fx.context.getDevice().destroyFence(signaledFence);
+
+        // Unsubmitted unsignaled fence (never bound to a queue -> safe to destroy after timeout without VUID-01120)
+        vk::Fence unsignaledFence;
+        vk::FenceCreateInfo unsignaledInfo{};
+        REQUIRE(fx.context.getDevice().createFence(&unsignaledInfo, nullptr, &unsignaledFence) == vk::Result::eSuccess);
+
+        ScopedTimeoutEnv shortTimeout("USD_VK_FENCE_TIMEOUT_SEC", "0.15", setEnv);
+        const auto t0 = std::chrono::steady_clock::now();
+        const vk::Result waitRes = fx.context.waitForFenceBounded(unsignaledFence, false, "issue2_real_timeout_test");
+        const double elapsedSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+        REQUIRE(waitRes == vk::Result::eTimeout);
+        REQUIRE(elapsedSec >= 0.13);
+        REQUIRE(elapsedSec < 1.0);
+        REQUIRE(fx.context.isDeviceLost());
+        REQUIRE(fx.context.getFenceTimeoutCount() == 1u);
+
+        fx.context.getDevice().destroyFence(unsignaledFence);
+        REQUIRE(fx.context.getValidationErrorCount() == 0u);
+    }
+
+    // Part C: Bounded AsyncComputeSync::waitHost() timeline semaphore timeout (no UINT64_MAX hang)
+    {
+        usd_vk::test::ScopedVulkanTestContext fx(320, 240, /*enableValidation=*/true, "Issue2TimelineTimeout");
+        SKIP_IF_NO_DISPLAY(fx);
+        REQUIRE(fx.ready());
+
+        usd_vk::AsyncComputeSync asyncSync;
+        REQUIRE(asyncSync.initialize(fx.context, 2u));
+
+        ScopedTimeoutEnv shortTimeout("USD_VK_FENCE_TIMEOUT_SEC", "0.15", setEnv);
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = asyncSync.waitHost(/*value=*/99999ull); // Default timeoutNs=UINT64_MAX -> bounded!
+        const double elapsedSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+        REQUIRE_FALSE(ok);
+        REQUIRE(elapsedSec >= 0.13);
+        REQUIRE(elapsedSec < 1.0);
+        REQUIRE(fx.context.isDeviceLost());
+        REQUIRE(fx.context.getFenceTimeoutCount() == 1u);
+
+        asyncSync.cleanup(fx.context);
+        REQUIRE(fx.context.getValidationErrorCount() == 0u);
+    }
 }

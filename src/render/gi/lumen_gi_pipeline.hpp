@@ -101,7 +101,13 @@ public:
     }
 
     /**
-     * @brief Upload GPU frustum cull candidate instances whenever scene draws change.
+     * @brief Stage GPU frustum cull candidate instances for lazy per-slot copy inside `recordCull()`
+     *        (0 waitIdle / 0 single-time submits on steady-state animated frames).
+     */
+    void stageCullInstances(VulkanContext& context, const SceneGpuBridge& bridge);
+
+    /**
+     * @brief Compatibility wrapper forwarding to `stageCullInstances()`.
      */
     void updateCullInstances(VulkanContext& context, const SceneGpuBridge& bridge);
 
@@ -120,6 +126,11 @@ public:
      */
     void recordAsyncComputeCull(vk::CommandBuffer computeCmd, const VulkanContext& context,
                                 const glm::mat4& unjitteredViewProj, uint32_t frameSlot = 0u);
+
+    /**
+     * @brief Mark `frameSlot`'s cull instance upload as unsubmitted when a recorded frame fails submission.
+     */
+    void invalidateCullSlot(uint32_t frameSlot);
 
     /**
      * @brief Update descriptor sets when scene buffers, textures, or TLAS changed.

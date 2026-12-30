@@ -126,7 +126,13 @@ bool VulkanBuffer::createBuffer(VulkanContext& context, vk::DeviceSize size, vk:
 
     const bool wantsHost = static_cast<bool>(properties & vk::MemoryPropertyFlagBits::eHostVisible);
     if (wantsHost) {
-        memUsage = VMA_MEMORY_USAGE_AUTO;
+        const bool isTransferOnly =
+            static_cast<bool>(usage &
+                              (vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst)) &&
+            !static_cast<bool>(usage &
+                               (vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
+                                vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer));
+        memUsage = isTransferOnly ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO;
         const bool isReadback = static_cast<bool>(properties & vk::MemoryPropertyFlagBits::eHostCached) ||
                                 (static_cast<bool>(usage & vk::BufferUsageFlagBits::eTransferDst) &&
                                  !static_cast<bool>(usage & vk::BufferUsageFlagBits::eTransferSrc));
@@ -152,7 +158,7 @@ bool VulkanBuffer::uploadViaStaging(VulkanContext& context, const void* data, vk
     }
 
     VulkanBuffer staging;
-    if (!staging.createVma(context, size, vk::BufferUsageFlagBits::eTransferSrc, VMA_MEMORY_USAGE_AUTO,
+    if (!staging.createVma(context, size, vk::BufferUsageFlagBits::eTransferSrc, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
                            vk::MemoryPropertyFlagBits::eHostVisible)) {
         SPDLOG_ERROR("VulkanBuffer::uploadViaStaging: failed to create staging buffer");
@@ -196,7 +202,8 @@ bool VulkanBuffer::readback(VulkanContext& context, void* outData, vk::DeviceSiz
     }
 
     VulkanBuffer readbackStaging;
-    if (!readbackStaging.createVma(context, size, vk::BufferUsageFlagBits::eTransferDst, VMA_MEMORY_USAGE_AUTO,
+    if (!readbackStaging.createVma(context, size, vk::BufferUsageFlagBits::eTransferDst,
+                                   VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
                                    vk::MemoryPropertyFlagBits::eHostVisible)) {
         SPDLOG_ERROR("VulkanBuffer::readback: failed to create readback staging buffer");
