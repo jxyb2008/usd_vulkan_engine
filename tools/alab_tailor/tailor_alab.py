@@ -49,6 +49,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -59,6 +60,48 @@ USDCHECKER_DEFAULT = "/opt/hfs22.0.508/bin/usdchecker"
 GCC15_DEFAULT = "/opt/rh/gcc-toolset-15/root/usr/bin/g++"
 
 
+def _find_hython_executable() -> Optional[str]:
+    """Locate Houdini's hython executable across Linux and Windows."""
+    hfs = os.environ.get("HFS")
+    if hfs:
+        cand = Path(hfs) / "bin" / ("hython.exe" if os.name == "nt" else "hython")
+        if cand.is_file():
+            return str(cand)
+    on_path = shutil.which("hython")
+    if on_path:
+        return on_path
+    if os.name == "nt":
+        sidefx_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Side Effects Software"
+        if sidefx_root.is_dir():
+            cands = sorted(sidefx_root.glob("Houdini */bin/hython.exe"), reverse=True)
+            if cands:
+                return str(cands[0])
+    else:
+        if os.path.isfile(HYTHON_DEFAULT):
+            return HYTHON_DEFAULT
+        cands = sorted(Path("/opt").glob("hfs*/bin/hython"), reverse=True)
+        if cands:
+            return str(cands[0])
+    return None
+
+
+def _find_usdchecker_executable() -> Optional[str]:
+    """Locate usdchecker across project-local OpenUSD, Houdini, and PATH."""
+    exe_name = "usdchecker.exe" if os.name == "nt" else "usdchecker"
+    repo_root = Path(__file__).resolve().parents[2]
+    local_uc = repo_root / "third_party" / "openusd" / "install" / "26.11.1" / "bin" / exe_name
+    if local_uc.is_file():
+        return str(local_uc)
+    hython = _find_hython_executable()
+    if hython:
+        sibling = Path(hython).parent / exe_name
+        if sibling.is_file():
+            return str(sibling)
+    if os.name != "nt" and os.path.isfile(USDCHECKER_DEFAULT):
+        return USDCHECKER_DEFAULT
+    return shutil.which("usdchecker")
+
+
 def ensure_hython_runtime() -> None:
     """Re-exec under Houdini's hython (OpenUSD + OIIO + numpy) if needed."""
     try:
@@ -67,8 +110,15 @@ def ensure_hython_runtime() -> None:
         from pxr import Sdf, Usd  # noqa: F401
         return
     except ImportError:
-        if os.path.exists(HYTHON_DEFAULT) and os.path.realpath(sys.executable) != os.path.realpath(HYTHON_DEFAULT):
-            os.execv(HYTHON_DEFAULT, [HYTHON_DEFAULT] + sys.argv)
+        if os.environ.get("_USD_VK_HYTHON_REEXEC") == "1":
+            raise
+        hython = _find_hython_executable()
+        if hython and os.path.normcase(os.path.realpath(sys.executable)) != os.path.normcase(os.path.realpath(hython)):
+            reexec_env = dict(os.environ)
+            reexec_env["_USD_VK_HYTHON_REEXEC"] = "1"
+            if os.name == "nt":
+                raise SystemExit(subprocess.call([hython] + sys.argv, env=reexec_env))
+            os.execve(hython, [hython] + sys.argv, reexec_env)
         raise
 
 
@@ -83,29 +133,92 @@ from pxr import Gf, Sdf, Tf, Usd, UsdGeom, UsdLux, UsdShade, Vt  # noqa: E402
 # Native C++20 BC7 / BC4 / BC6H DDS DX10 Encoder Loader
 # ============================================================================
 
+def _find_vcvars64_windows() -> Optional[Path]:
+    vswhere = (
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        / "Microsoft Visual Studio"
+        / "Installer"
+        / "vswhere.exe"
+    )
+    if vswhere.is_file():
+        for extra_flags in ([], ["-prerelease"]):
+            proc = subprocess.run(
+                [
+                    str(vswhere),
+                    "-latest",
+                    "-products",
+                    "*",
+                    *extra_flags,
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            vs_path = proc.stdout.strip()
+            if proc.returncode == 0 and vs_path:
+                cand = Path(vs_path) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                if cand.is_file():
+                    return cand
+    return None
+
+
 def compile_and_load_bc_encoder() -> ctypes.CDLL:
-    """Compile tools/alab_tailor/bc_encode.cpp once into /tmp cache and load via ctypes."""
+    """Compile tools/alab_tailor/bc_encode.cpp once into temp cache and load via ctypes."""
     script_dir = Path(__file__).resolve().parent
     cpp_path = script_dir / "bc_encode.cpp"
     if not cpp_path.is_file():
         raise FileNotFoundError(f"Missing C++ block encoder source: {cpp_path}")
 
     src_hash = hashlib.sha256(cpp_path.read_bytes()).hexdigest()[:12]
-    so_path = Path(f"/tmp/usd_vk_bc_encode_{src_hash}.so")
+    cache_dir = Path(tempfile.gettempdir())
+    ext = ".dll" if os.name == "nt" else ".so"
+    lib_path = cache_dir / f"usd_vk_bc_encode_{src_hash}{ext}"
 
-    if not so_path.is_file():
-        cxx = GCC15_DEFAULT if os.path.isfile(GCC15_DEFAULT) else (shutil.which("g++") or "g++")
-        tmp_so = Path(f"/tmp/usd_vk_bc_encode_{src_hash}.{os.getpid()}.so")
-        cmd = [
-            cxx, "-O3", "-march=native", "-std=c++20",
-            "-Wall", "-Wextra", "-shared", "-fPIC",
-            str(cpp_path), "-o", str(tmp_so),
-        ]
-        print(f"[bc_encode] Compiling {cpp_path.name} -> {so_path} ({cxx}) ...")
-        subprocess.run(cmd, check=True)
-        os.replace(tmp_so, so_path)
+    if not lib_path.is_file():
+        tmp_lib = cache_dir / f"usd_vk_bc_encode_{src_hash}.{os.getpid()}{ext}"
+        if os.name == "nt":
+            tmp_obj = cache_dir / f"usd_vk_bc_encode_{src_hash}.{os.getpid()}.obj"
+            vcvars = _find_vcvars64_windows()
+            cl_cmd = (
+                f'cl /nologo /O2 /std:c++20 /EHsc /W3 /LD '
+                f'/Fo"{tmp_obj}" "{cpp_path}" /Fe"{tmp_lib}"'
+            )
+            if vcvars is not None:
+                print(f"[bc_encode] Compiling {cpp_path.name} -> {lib_path} (MSVC via {vcvars.name}) ...")
+                full_cmd = f'cmd.exe /d /s /c "call "{vcvars}" >nul && {cl_cmd}"'
+                subprocess.run(full_cmd, check=True)
+            else:
+                print(f"[bc_encode] Compiling {cpp_path.name} -> {lib_path} (cl.exe) ...")
+                subprocess.run(cl_cmd, check=True)
+            for sidecar in (tmp_obj, tmp_lib.with_suffix(".lib"), tmp_lib.with_suffix(".exp")):
+                try:
+                    sidecar.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            cxx = GCC15_DEFAULT if os.path.isfile(GCC15_DEFAULT) else (shutil.which("g++") or "g++")
+            cmd = [
+                cxx, "-O3", "-march=native", "-std=c++20",
+                "-Wall", "-Wextra", "-shared", "-fPIC",
+                str(cpp_path), "-o", str(tmp_lib),
+            ]
+            print(f"[bc_encode] Compiling {cpp_path.name} -> {lib_path} ({cxx}) ...")
+            subprocess.run(cmd, check=True)
+        try:
+            os.replace(tmp_lib, lib_path)
+        except PermissionError:
+            if not lib_path.is_file():
+                raise
+            try:
+                tmp_lib.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    lib = ctypes.CDLL(str(so_path))
+    lib = ctypes.CDLL(str(lib_path))
     lib.bc_encode_dds_bc7.argtypes = [
         ctypes.c_char_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -1246,7 +1359,7 @@ def _rewrite_procedural_materials_usda(src_mat: Path, dst_mat: Path, dst_alab: P
             ok = cand_abs.is_file()
         if not ok:
             return None
-        authored_rel = new_path
+        authored_rel = new_path.replace("\\", "/")
         if not authored_rel.startswith(("./", "../", "/")):
             authored_rel = "./" + authored_rel
         return authored_rel, slot
@@ -1346,8 +1459,15 @@ def tailor_baked_procedurals(
     if not stage:
         raise RuntimeError(f"Failed to open source entry stage for procedurals inspection: {src_entry}")
 
-    src_bp_real = os.path.realpath(str(src_bp_dir))
+    src_bp_real = os.path.normcase(os.path.realpath(str(src_bp_dir)))
     ref_time = Usd.TimeCode(1004.0)
+
+    def _is_under_src_bp(layer_path: str) -> bool:
+        norm_layer = os.path.normcase(os.path.realpath(layer_path))
+        try:
+            return os.path.commonpath([norm_layer, src_bp_real]) == src_bp_real
+        except ValueError:
+            return False
 
     prim_infos: List[Dict[str, Any]] = []
     for prim in stage.TraverseAll():
@@ -1360,7 +1480,7 @@ def tailor_baked_procedurals(
         stack = pts_attr.GetPropertyStack(ref_time)
         if not stack or not stack[0].layer.realPath:
             continue
-        if not os.path.realpath(stack[0].layer.realPath).startswith(src_bp_real):
+        if not _is_under_src_bp(stack[0].layer.realPath):
             continue
 
         vc = bc.GetCurveVertexCountsAttr().Get(ref_time)
@@ -1717,17 +1837,37 @@ def _find_bold_sans_font(size: int) -> Any:
     """Locate a crisp sans-serif TrueType font for the TV test-card caption."""
     from PIL import ImageFont
 
-    candidates = (
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/gnu-free/FreeSansBold.ttf",
+    candidates: List[str] = []
+    if os.name == "nt":
+        win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        candidates.extend(
+            str(win_fonts / name)
+            for name in ("arialbd.ttf", "segoeuib.ttf", "calibrib.ttf", "verdanab.ttf")
+        )
+    elif sys.platform == "darwin":
+        candidates.extend(
+            (
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/Library/Fonts/Arial Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            )
+        )
+    candidates.extend(
+        (
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/gnu-free/FreeSansBold.ttf",
+        )
     )
     for fp in candidates:
         if os.path.isfile(fp):
             return ImageFont.truetype(fp, size)
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def _gaussian_blur_f32(arr: np.ndarray, radius: float) -> np.ndarray:
@@ -2601,7 +2741,7 @@ def verify_tailored_output(
             "render_curves_prims": render_curves_prims,
             "render_curves_segs_1004": render_curves_segs_1004,
             "render_curves_segs_1057": render_curves_segs_1057,
-            "dome_texture": os.path.relpath(dome_path, dst_alab) if dome_path else "",
+            "dome_texture": os.path.relpath(dome_path, dst_alab).replace("\\", "/") if dome_path else "",
             "dome_exists": bool(dome_path and os.path.isfile(dome_path)),
             "dds_shader_refs": dds_refs,
             "non_ior_exr_refs": exr_active_refs,
@@ -2654,12 +2794,13 @@ def verify_tailored_output(
     ver["oiio_dds_spot_checks"] = dds_checks
 
     # 6. Optional usdchecker on entry stages (with --skipVariants so combinatorial variants don't explode)
-    if run_usdchecker and os.path.isfile(USDCHECKER_DEFAULT):
+    usdchecker_bin = _find_usdchecker_executable()
+    if run_usdchecker and usdchecker_bin:
         uc_results = {}
         for entry_name in ("entry_tailored_realtime.usda", "entry_tailored_no_fur.usda"):
             try:
                 proc = subprocess.run(
-                    [USDCHECKER_DEFAULT, "--skipVariants", "--noAssetChecks", str(dst_alab / entry_name)],
+                    [usdchecker_bin, "--skipVariants", "--noAssetChecks", str(dst_alab / entry_name)],
                     capture_output=True, text=True, check=False, timeout=90,
                 )
                 uc_results[entry_name] = {

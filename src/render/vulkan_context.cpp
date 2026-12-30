@@ -1,5 +1,6 @@
 #include "vulkan_context.hpp"
 #include "core/logger.hpp"
+#include "core/path_utils.hpp"
 #include "gi/gi_types.hpp"
 #include "vulkan_swapchain.hpp"
 
@@ -7,7 +8,6 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -21,34 +21,37 @@ namespace {
 constexpr const char* kValidationLayerName = "VK_LAYER_KHRONOS_validation";
 
 bool isEnvFlagEnabled(const char* name) {
-#if defined(_MSC_VER)
-    char* value = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&value, &len, name) != 0 || value == nullptr) {
-        return false;
-    }
-    const bool enabled = (std::strcmp(value, "1") == 0);
-    std::free(value);
-    return enabled;
-#else
-    const char* value = std::getenv(name);
-    return value != nullptr && std::strcmp(value, "1") == 0;
-#endif
+    const auto value = getEnvVar(name);
+    return value.has_value() && *value == "1";
 }
 
 VKAPI_ATTR VkBool32 VKAPI_CALL debugUtilsCallback(VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
-                                                  VkDebugUtilsMessageTypeFlagsEXT /*messageType*/,
+                                                  VkDebugUtilsMessageTypeFlagsEXT messageType,
                                                   const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
                                                   void* pUserData) {
     const char* message =
         (pCallbackData && pCallbackData->pMessage) ? pCallbackData->pMessage : "<empty validation message>";
 
     if (messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
-        if (pUserData) {
+        // Count genuine Vulkan validation errors (VALIDATION bit) and non-loader errors,
+        // while downgrading only ambient host missing third-party layer manifest errors
+        // (e.g. stale Windows registry entries like EOSOverlayVkLayer-Win64.json) without
+        // masking real Vulkan Loader failures.
+        const bool isStaleLoaderManifestError =
+            ((messageType & VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT) == 0u) &&
+            ((messageType & VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT) != 0u) && pCallbackData != nullptr &&
+            pCallbackData->pMessageIdName != nullptr &&
+            std::strcmp(pCallbackData->pMessageIdName, "Loader Message") == 0 &&
+            std::strstr(message, "loader_get_json: Failed to open JSON file") != nullptr;
+        if (pUserData && !isStaleLoaderManifestError) {
             auto* errorCounter = static_cast<std::atomic<uint32_t>*>(pUserData);
             errorCounter->fetch_add(1, std::memory_order_relaxed);
         }
-        SPDLOG_ERROR("[Vulkan Validation] {}", message);
+        if (isStaleLoaderManifestError) {
+            SPDLOG_WARN("[Vulkan Loader] {}", message);
+        } else {
+            SPDLOG_ERROR("[Vulkan Validation] {}", message);
+        }
     } else if (messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
         SPDLOG_WARN("[Vulkan Validation] {}", message);
     } else if (messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT) {
@@ -167,7 +170,7 @@ VulkanContext::VulkanContext(VulkanContext&& other) noexcept
       m_vmaAllocator(std::exchange(other.m_vmaAllocator, VK_NULL_HANDLE)),
       m_window(std::exchange(other.m_window, nullptr)), m_swapchain(std::move(other.m_swapchain)),
       m_queueFamilyIndices(std::exchange(other.m_queueFamilyIndices, VulkanQueueFamilyIndices{})),
-      m_apiVersion(std::exchange(other.m_apiVersion, VK_API_VERSION_1_3)),
+      m_apiVersion(std::exchange(other.m_apiVersion, VK_API_VERSION_1_3)), m_deviceName(std::move(other.m_deviceName)),
       m_timestampPeriodNs(std::exchange(other.m_timestampPeriodNs, 0.0f)),
       m_graphicsTimestampValidBits(std::exchange(other.m_graphicsTimestampValidBits, 0u)),
       m_computeTimestampValidBits(std::exchange(other.m_computeTimestampValidBits, 0u)),
@@ -214,6 +217,7 @@ VulkanContext& VulkanContext::operator=(VulkanContext&& other) noexcept {
         m_swapchain = std::move(other.m_swapchain);
         m_queueFamilyIndices = std::exchange(other.m_queueFamilyIndices, VulkanQueueFamilyIndices{});
         m_apiVersion = std::exchange(other.m_apiVersion, VK_API_VERSION_1_3);
+        m_deviceName = std::move(other.m_deviceName);
         m_timestampPeriodNs = std::exchange(other.m_timestampPeriodNs, 0.0f);
         m_graphicsTimestampValidBits = std::exchange(other.m_graphicsTimestampValidBits, 0u);
         m_computeTimestampValidBits = std::exchange(other.m_computeTimestampValidBits, 0u);
@@ -396,6 +400,7 @@ void VulkanContext::shutdown() noexcept {
     m_queueFamilyIndices = VulkanQueueFamilyIndices{};
     m_window = nullptr;
     m_apiVersion = VK_API_VERSION_1_3;
+    m_deviceName.clear();
     m_timestampPeriodNs = 0.0f;
     m_graphicsTimestampValidBits = 0u;
     m_computeTimestampValidBits = 0u;
@@ -812,10 +817,11 @@ bool VulkanContext::pickPhysicalDevice() {
     m_apiVersion = std::max(VK_API_VERSION_1_3, bestApiVersion);
 
     vk::PhysicalDeviceProperties chosenProps = m_physicalDevice.getProperties();
-    SPDLOG_INFO("VulkanContext: Selected GPU '{}' (device Vulkan {}.{}.{}, active API {}.{})",
-                chosenProps.deviceName.data(), VK_API_VERSION_MAJOR(chosenProps.apiVersion),
-                VK_API_VERSION_MINOR(chosenProps.apiVersion), VK_API_VERSION_PATCH(chosenProps.apiVersion),
-                VK_API_VERSION_MAJOR(m_apiVersion), VK_API_VERSION_MINOR(m_apiVersion));
+    m_deviceName = chosenProps.deviceName.data();
+    SPDLOG_INFO("VulkanContext: Selected GPU '{}' (device Vulkan {}.{}.{}, active API {}.{})", m_deviceName,
+                VK_API_VERSION_MAJOR(chosenProps.apiVersion), VK_API_VERSION_MINOR(chosenProps.apiVersion),
+                VK_API_VERSION_PATCH(chosenProps.apiVersion), VK_API_VERSION_MAJOR(m_apiVersion),
+                VK_API_VERSION_MINOR(m_apiVersion));
     return true;
 }
 

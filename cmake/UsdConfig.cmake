@@ -84,6 +84,10 @@ if(DEFINED ONETBB_ROOT AND EXISTS "${ONETBB_ROOT}")
     endif()
     set(TBB_ROOT "${ONETBB_ROOT}" CACHE PATH "oneTBB root" FORCE)
     find_package(TBB ${ONETBB_VERSION} CONFIG REQUIRED PATHS "${ONETBB_ROOT}" NO_DEFAULT_PATH)
+    if(MSVC AND TARGET TBB::tbb)
+        # Prevent oneTBB header auto-link pragma from requesting tbb12_debug.lib when _DEBUG is defined
+        target_compile_definitions(TBB::tbb INTERFACE __TBB_NO_IMPLICIT_LINKAGE=1)
+    endif()
     message(STATUS "oneTBB root: ${ONETBB_ROOT} (TBB_DIR=${TBB_DIR})")
 endif()
 
@@ -195,6 +199,85 @@ if(TARGET usd AND NOT TARGET USD::Usd)
 endif()
 
 set(USD_PLUGIN_DIR "${USD_ROOT}/lib/usd" CACHE PATH "OpenUSD plugin directory")
+
+#==============================================================================
+# Windows Runtime DLL & Colocated OpenUSD Plugin Staging Helper
+#==============================================================================
+# On Windows, copying TARGET_RUNTIME_DLLS next to an executable relocates
+# usd_plug.dll away from ${USD_ROOT}/lib. Colocating ${USD_PLUGIN_DIR} into
+# $<TARGET_FILE_DIR>/usd ensures usd_plug.dll discovers every plugInfo.json
+# automatically with zero PXR_PLUGINPATH_NAME/PATH setup AND resolves every
+# "LibraryPath": "../../usd_*.dll" to the exact already-loaded DLL in the
+# executable directory (preventing duplicate DLL loads / plugin deadlocks).
+function(usd_vk_stage_windows_runtime target_name)
+    if(NOT WIN32)
+        return()
+    endif()
+    add_custom_command(TARGET ${target_name} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E
+            $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${target_name}>>,copy_if_different,true>
+            $<TARGET_RUNTIME_DLLS:${target_name}>
+            "$<TARGET_FILE_DIR:${target_name}>"
+        COMMAND_EXPAND_LISTS
+        COMMENT "Copying runtime DLLs for ${target_name}"
+    )
+    if(DEFINED USD_PLUGIN_DIR AND IS_DIRECTORY "${USD_PLUGIN_DIR}")
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
+                "${USD_PLUGIN_DIR}"
+                "$<TARGET_FILE_DIR:${target_name}>/usd"
+            COMMENT "Staging OpenUSD plugin metadata for ${target_name}"
+        )
+    endif()
+endfunction()
+
+# Shared-directory staging helper for sibling executables emitted into the same
+# output directory (e.g. all test executables in ${PROJECT_BINARY_DIR}/tests/).
+# Running a single custom target once avoids concurrent POST_BUILD NTFS
+# file-sharing collisions during parallel Ninja builds while still ensuring DLLs
+# and OpenUSD plugins are staged when building any individual target.
+function(usd_vk_create_windows_runtime_stage_target stage_target source_target dest_dir)
+    if(NOT WIN32)
+        return()
+    endif()
+    if(TARGET "${stage_target}")
+        return()
+    endif()
+    get_property(_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(_is_multi_config)
+        set(_effective_dest "${dest_dir}/$<CONFIG>")
+    else()
+        set(_effective_dest "${dest_dir}")
+    endif()
+    set(_stage_cmds
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_effective_dest}"
+        COMMAND "${CMAKE_COMMAND}" -E
+            $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${source_target}>>,copy_if_different,true>
+            $<TARGET_RUNTIME_DLLS:${source_target}>
+            "${_effective_dest}"
+    )
+    if(DEFINED USD_PLUGIN_DIR AND IS_DIRECTORY "${USD_PLUGIN_DIR}")
+        list(APPEND _stage_cmds
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
+                "${USD_PLUGIN_DIR}"
+                "${_effective_dest}/usd"
+        )
+    endif()
+    add_custom_target(${stage_target}
+        ${_stage_cmds}
+        COMMAND_EXPAND_LISTS
+        COMMENT "Staging Windows runtime DLLs and OpenUSD plugins into ${_effective_dest}"
+    )
+    if(TARGET vulkan)
+        add_dependencies(${stage_target} vulkan)
+    endif()
+    if(TARGET shaderc_shared)
+        get_target_property(_shaderc_imported shaderc_shared IMPORTED)
+        if(NOT _shaderc_imported)
+            add_dependencies(${stage_target} shaderc_shared)
+        endif()
+    endif()
+endfunction()
 
 message(STATUS "OpenUSD Configuration Summary:")
 message(STATUS "  OpenUSD Version:      ${PXR_VERSION} (${USD_ROOT})")
